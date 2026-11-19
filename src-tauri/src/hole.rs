@@ -22,6 +22,17 @@ pub fn compact_layout() -> Layout {
 }
 
 pub fn create(app: &AppHandle, core: &Arc<Core>) -> tauri::Result<WebviewWindow> {
+    let s = core.settings();
+    let pos = match (s.hole_x, s.hole_y) {
+        (Some(x), Some(y)) if on_some_monitor(app, x, y) => (x, y),
+        _ => default_position(app),
+    };
+    core.update_settings(|s| {
+        s.hole_x = Some(pos.0);
+        s.hole_y = Some(pos.1);
+    });
+    // Created visible and already in place: on Windows, wry hooks drag-and-drop into the
+    // WebView2 child windows that exist at creation; a hidden window can miss them (=> 🚫 cursor).
     let b = WebviewWindowBuilder::new(app, "hole", WebviewUrl::App("hole.html".into()))
         .title("Wormhole")
         .inner_size(COMPACT, COMPACT)
@@ -33,26 +44,16 @@ pub fn create(app: &AppHandle, core: &Arc<Core>) -> tauri::Result<WebviewWindow>
         .skip_taskbar(true)
         .shadow(false)
         .focused(false)
-        .visible(false);
+        .position(pos.0, pos.1)
+        .visible(true);
     #[cfg(windows)]
     let b = b.always_on_bottom(true);
     #[cfg(target_os = "macos")]
     let b = b.visible_on_all_workspaces(true);
     let w = b.build()?;
-
-    let s = core.settings();
-    let pos = match (s.hole_x, s.hole_y) {
-        (Some(x), Some(y)) if on_some_monitor(app, x, y) => (x, y),
-        _ => default_position(app),
-    };
-    core.update_settings(|s| {
-        s.hole_x = Some(pos.0);
-        s.hole_y = Some(pos.1);
-    });
-    w.set_position(LogicalPosition::new(pos.0, pos.1))?;
     pin_to_desktop(&w);
-    if s.hole_visible {
-        w.show()?;
+    if !s.hole_visible {
+        w.hide()?;
     }
     Ok(w)
 }

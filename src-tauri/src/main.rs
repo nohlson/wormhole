@@ -201,6 +201,18 @@ fn main() {
             if !core.settings().onboarded {
                 setup::open_window(app.handle());
             }
+            #[cfg(windows)]
+            {
+                let c = core.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if setup::network_is_public() {
+                        c.notify(
+                            "Wormhole can't receive on a Public network",
+                            "Windows has this network set to Public. Set it to Private to receive files (Wormhole → Settings).",
+                        );
+                    }
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {

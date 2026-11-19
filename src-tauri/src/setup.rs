@@ -112,18 +112,43 @@ fn platform_checks(_core: &Arc<Core>) -> Vec<Check> {
 }
 
 #[cfg(windows)]
-fn platform_checks(_core: &Arc<Core>) -> Vec<Check> {
-    let rule = cmd("netsh")
+fn powershell(script: &str) -> String {
+    cmd("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// True when every connected network is Public (Wormhole's firewall rule won't apply).
+#[cfg(windows)]
+pub fn network_is_public() -> bool {
+    let cats = powershell("(Get-NetConnectionProfile | Select-Object -ExpandProperty NetworkCategory) -join ','");
+    !cats.is_empty() && !(cats.contains("Private") || cats.contains("Domain"))
+}
+
+/// (our allow rule present, enabled inbound block rules for this exe)
+#[cfg(windows)]
+fn firewall_state() -> (bool, usize) {
+    let allow = cmd("netsh")
         .args(["advfirewall", "firewall", "show", "rule", &format!("name={FIREWALL_RULE}")])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
-    let cats = cmd("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-NetConnectionProfile | Select-Object -ExpandProperty NetworkCategory) -join ','"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    let private = cats.contains("Private") || cats.contains("Domain");
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default().replace('\'', "''");
+    let blocks = powershell(&format!(
+        "@(Get-NetFirewallApplicationFilter -Program '{exe}' -ErrorAction SilentlyContinue | Get-NetFirewallRule | Where-Object {{ $_.Enabled -eq 'True' -and $_.Action -eq 'Block' -and $_.Direction -eq 'Inbound' }}).Count"
+    ))
+    .parse()
+    .unwrap_or(0);
+    (allow, blocks)
+}
+
+#[cfg(windows)]
+fn platform_checks(_core: &Arc<Core>) -> Vec<Check> {
+    let (allow, blocks) = firewall_state();
+    let rule = allow && blocks == 0;
+    let private = !network_is_public();
     vec![
         Check {
             id: "firewall",
@@ -131,10 +156,12 @@ fn platform_checks(_core: &Arc<Core>) -> Vec<Check> {
             ok: Some(rule),
             detail: if rule {
                 "Wormhole may receive files from your local network (private networks only).".into()
+            } else if blocks > 0 {
+                "Windows Firewall has a rule blocking Wormhole (often from a dismissed “Allow access?” prompt). Click Fix to replace it.".into()
             } else {
                 "Wormhole needs a firewall rule to receive files. It only allows this app, on private networks, from your local subnet.".into()
             },
-            action: if rule { None } else { Some(("fix_firewall", "Allow")) },
+            action: if rule { None } else { Some(("fix_firewall", "Fix")) },
         },
         Check {
             id: "network_profile",
@@ -177,8 +204,9 @@ fn add_firewall_rule(port: u16) {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = exe.display().to_string();
     let base = format!("netsh advfirewall firewall add rule name=\"{FIREWALL_RULE}\" dir=in action=allow program=\"{exe}\" profile=private remoteip=localsubnet enable=yes");
+    // Remove every rule for this exe first (incl. Windows' auto-created block rules, which beat allow rules).
     let params = format!(
-        "/c netsh advfirewall firewall delete rule name=\"{FIREWALL_RULE}\" & {base} protocol=TCP localport={port} & {base} protocol=UDP localport=5353"
+        "/c netsh advfirewall firewall delete rule name=all program=\"{exe}\" & netsh advfirewall firewall delete rule name=\"{FIREWALL_RULE}\" & {base} protocol=TCP localport={port} & {base} protocol=UDP localport=5353"
     );
     let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let (verb, file, params) = (w("runas"), w("cmd.exe"), w(&params));

@@ -24,6 +24,7 @@ let layout: Layout = { size: 132, cx: 66, cy: 66, expanded: false };
 let peers: Peer[] = [];
 const transfers = new Map<number, Transfer>();
 const flashes = new Map<string, { ok: boolean; until: number }>(); // per peer id, or "hole"
+const errors = new Map<string, { msg: string; until: number }>(); // per peer id: why the last send failed
 let dragging = false;
 let pointer: { x: number; y: number } | null = null;
 let hover: Target = null;
@@ -34,15 +35,15 @@ let pulse = 0; // implosion pulse on drop
 
 // ---------- particles (accretion disk) ----------
 interface P { r: number; a: number; w: number; len: number; hue: number; alpha: number }
-const particles: P[] = Array.from({ length: 220 }, () => {
+const particles: P[] = Array.from({ length: 60 }, () => {
   const t = Math.random();
   const r = 0.5 + Math.pow(t, 1.6) * 0.62; // fraction of HOLE_R, denser near center
   return {
     r, a: Math.random() * Math.PI * 2,
-    w: 0.6 + Math.random() * 1.6,
-    len: 0.15 + Math.random() * 0.5,
+    w: 0.5 + Math.random() * 0.6,
+    len: 0.12 + Math.random() * 0.3,
     hue: 30 - (r - 0.5) * 380 + Math.random() * 30, // warm inside -> violet/blue outside
-    alpha: 0.25 + Math.random() * 0.55,
+    alpha: 0.06 + Math.random() * 0.16,
   };
 });
 
@@ -88,13 +89,19 @@ async function expand() {
 function scheduleCollapse(delay = 700) {
   clearTimeout(collapseTimer);
   collapseTimer = window.setTimeout(async () => {
-    if (dragging || activeOut()) return scheduleCollapse(delay);
+    const now = performance.now();
+    if (dragging || activeOut() || [...errors.values()].some((e) => e.until > now)) return scheduleCollapse(delay);
     if (layout.expanded) layout = await invoke<Layout>("hole_expand", { expand: false });
   }, delay);
 }
 
 // ---------- drag & drop from the OS ----------
-const toLocal = (p: { x: number; y: number }) => ({ x: p.x / devicePixelRatio, y: p.y / devicePixelRatio });
+// macOS (wry) reports drag positions in points despite the "physical" type; Windows reports real pixels.
+const IS_MAC = navigator.userAgent.includes("Mac");
+const toLocal = (p: { x: number; y: number }) => {
+  const k = IS_MAC ? 1 : devicePixelRatio;
+  return { x: p.x / k, y: p.y / k };
+};
 
 getCurrentWebview().onDragDropEvent(async (e) => {
   const p = e.payload;
@@ -118,8 +125,7 @@ getCurrentWebview().onDragDropEvent(async (e) => {
       try {
         await invoke("send_files", { peerId: t.peer.id, paths: p.paths });
       } catch (err) {
-        flashes.set(t.peer.id, { ok: false, until: performance.now() + 1500 });
-        console.error(err);
+        showError(t.peer.id, String(err));
       }
       scheduleCollapse(2500); // stays open while transfer is active
     } else {
@@ -174,8 +180,27 @@ listen<Transfer>("transfer", (e) => {
   transfers.delete(t.id);
   const key = t.outgoing ? t.peer_id : "hole";
   if (t.state !== "cancelled") flashes.set(key, { ok: t.state === "done", until: performance.now() + 1400 });
+  if (t.outgoing && t.state === "failed") return showError(t.peer_id, t.message);
   if (t.outgoing) scheduleCollapse(1500);
 });
+
+function shortReason(msg: string) {
+  const m = msg.toLowerCase();
+  if (m.includes("reach") || m.includes("connect")) return "Can't reach";
+  if (m.includes("space")) return "Not enough space";
+  if (m.includes("paused")) return "Receiving paused";
+  if (m.includes("no longer available")) return "Not available";
+  if (m.includes("stalled")) return "Stalled";
+  return "Send failed";
+}
+
+function showError(peerId: string, msg: string) {
+  console.error(msg);
+  const until = performance.now() + 5000;
+  errors.set(peerId, { msg: shortReason(msg), until });
+  flashes.set(peerId, { ok: false, until: performance.now() + 1500 });
+  scheduleCollapse(5200);
+}
 
 invoke<HoleState>("hole_state").then((s) => {
   peers = s.peers;
@@ -195,15 +220,15 @@ function drawHole(t: number, dt: number) {
   const { cx, cy } = layout;
   const holeHover = hover?.kind === "hole";
   const target = dragging ? (holeHover ? 1 : 0.6) : incoming().length ? 0.45 : mouseInside ? 0.15 : 0;
-  energy += (target - energy) * Math.min(1, dt * 4);
-  pulse = Math.max(0, pulse - dt * 1.6);
-  const R = HOLE_R * (1 + energy * 0.08 - pulse * 0.12);
+  energy += (target - energy) * Math.min(1, dt * 2.5);
+  pulse = Math.max(0, pulse - dt * 1.2);
+  const R = HOLE_R * (1 + energy * 0.05 - pulse * 0.06);
 
-  // soft outer glow so it reads on light and dark wallpapers
-  const glow = ctx.createRadialGradient(cx, cy, R * 0.3, cx, cy, R * 1.45);
-  glow.addColorStop(0, "rgba(10,6,20,0.55)");
-  glow.addColorStop(0.55, `rgba(70,40,140,${0.22 + energy * 0.25})`);
-  glow.addColorStop(1, "rgba(60,40,140,0)");
+  // faint lens shadow for edge legibility; violet glow only fades in on drag
+  const glow = ctx.createRadialGradient(cx, cy, R * 0.3, cx, cy, R * 1.4);
+  glow.addColorStop(0, "rgba(0,0,0,0.10)");
+  glow.addColorStop(0.55, `rgba(110,80,200,${energy * 0.18})`);
+  glow.addColorStop(1, "rgba(110,80,200,0)");
   ctx.fillStyle = glow;
   ctx.beginPath();
   ctx.arc(cx, cy, R * 1.45, 0, Math.PI * 2);
@@ -211,13 +236,14 @@ function drawHole(t: number, dt: number) {
 
   // accretion disk
   ctx.save();
-  ctx.globalCompositeOperation = "lighter";
   ctx.lineCap = "round";
-  const speed = 0.55 + energy * 2.2 + pulse * 4;
+  // calm when idle; wakes up (faster, warmer, brighter) while a file is dragged over
+  const speed = 0.12 + energy * 1.0 + pulse * 1.5;
   for (const p of particles) {
     p.a += (dt * speed) / Math.pow(p.r, 1.5);
     const r = p.r * R;
-    ctx.strokeStyle = `hsla(${p.hue}, 95%, ${62 + energy * 10}%, ${p.alpha * (0.55 + energy * 0.45)})`;
+    const hue = 230 + (p.hue - 230) * energy;
+    ctx.strokeStyle = `hsla(${hue}, ${12 + energy * 58}%, ${88 - energy * 22}%, ${p.alpha * (1 + energy * 1.8)})`;
     ctx.lineWidth = p.w;
     ctx.beginPath();
     ctx.arc(cx, cy, r, p.a, p.a + p.len);
@@ -228,7 +254,7 @@ function drawHole(t: number, dt: number) {
   // event horizon
   const core = R * 0.47;
   const g = ctx.createRadialGradient(cx, cy, core * 0.75, cx, cy, core * 1.18);
-  g.addColorStop(0, "rgba(0,0,0,0.96)");
+  g.addColorStop(0, `rgba(0,0,0,${0.5 + energy * 0.15})`);
   g.addColorStop(1, "rgba(0,0,0,0)");
   ctx.fillStyle = g;
   ctx.beginPath();
@@ -236,8 +262,8 @@ function drawHole(t: number, dt: number) {
   ctx.fill();
 
   // photon ring
-  ctx.strokeStyle = `rgba(255,214,160,${0.35 + energy * 0.5 + Math.sin(t * 2.2) * 0.06})`;
-  ctx.lineWidth = 1.3;
+  ctx.strokeStyle = `rgba(255,236,210,${0.25 + energy * 0.35})`;
+  ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.arc(cx, cy, core * 1.06, 0, Math.PI * 2);
   ctx.stroke();
@@ -275,10 +301,10 @@ function flash(x: number, y: number, r: number, f: { ok: boolean; until: number 
   ctx.stroke();
 }
 
-function pill(text: string, x: number, y: number, bold = false) {
+function pill(text: string, x: number, y: number, bold = false, bad = false) {
   ctx.font = `${bold ? 600 : 500} 12px -apple-system, "Segoe UI", system-ui, sans-serif`;
   const w = Math.min(ctx.measureText(text).width, 150);
-  ctx.fillStyle = "rgba(14,10,24,0.72)";
+  ctx.fillStyle = bad ? "rgba(150,40,30,0.85)" : "rgba(14,10,24,0.72)";
   ctx.beginPath();
   ctx.roundRect(x - w / 2 - 8, y - 10, w + 16, 20, 10);
   ctx.fill();
@@ -296,6 +322,7 @@ function initials(name: string) {
 function drawOrbs(t: number) {
   const now = t * 1000;
   for (const [k, f] of flashes) if (f.until < now) flashes.delete(k);
+  for (const [k, e] of errors) if (e.until < now) errors.delete(k);
   const pos = orbPositions();
   for (const p of peers) {
     const o = pos.get(p.id);
@@ -348,8 +375,9 @@ function drawOrbs(t: number) {
     const f = flashes.get(p.id);
     if (f) flash(o.x, o.y, r + 6, f, t);
 
-    const label = tr ? (hov && !dragging ? "Cancel" : `${Math.floor((tr.done / (tr.total || 1)) * 100)}%`) : p.name;
-    pill(label, o.x, o.y + r + 16, hov);
+    const err = !tr ? errors.get(p.id) : undefined;
+    const label = tr ? (hov && !dragging ? "Cancel" : `${Math.floor((tr.done / (tr.total || 1)) * 100)}%`) : err ? err.msg : p.name;
+    pill(label, o.x, o.y + r + 16, hov, !!err);
   }
   if (dragging && peers.length === 0) pill("No devices nearby", layout.cx, layout.cy + HOLE_R + 24);
 }
@@ -358,9 +386,9 @@ let last = performance.now();
 let lastDraw = 0;
 function frame(now: number) {
   requestAnimationFrame(frame);
-  // idle: ~24fps to stay light on battery; full rate while interacting
+  // idle: ~12fps to stay light on battery; full rate while interacting
   const busy = dragging || layout.expanded || transfers.size > 0 || mouseInside || energy > 0.02 || pulse > 0;
-  if (!busy && now - lastDraw < 1000 / 24) return;
+  if (!busy && now - lastDraw < 1000 / 12) return;
   lastDraw = now;
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;

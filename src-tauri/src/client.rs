@@ -15,6 +15,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const UNREACHABLE: &str = "Can't reach this device";
 const JUNK: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini", ".localized"];
 
 pub type Entry = (Item, Option<PathBuf>);
@@ -38,7 +39,12 @@ pub fn spawn_send(core: Arc<Core>, peer: Peer, paths: Vec<PathBuf>) {
                 let msg = e.to_string();
                 let state = if msg == "cancelled" { "cancelled" } else { "failed" };
                 if state == "failed" {
-                    core.notify(&format!("Couldn't send to {}", peer.name), &msg);
+                    let body = if msg == UNREACHABLE {
+                        "Make sure Wormhole is running there. On Windows, the network must be set to Private (see Wormhole → Settings on that PC).".to_string()
+                    } else {
+                        msg.clone()
+                    };
+                    core.notify(&format!("Couldn't send to {}", peer.name), &body);
                 }
                 core.end_transfer(id, state, msg);
             }
@@ -108,15 +114,14 @@ fn rel_string(top: &str, rel: &Path) -> String {
 }
 
 async fn connect_any(addrs: &[SocketAddr]) -> Result<TcpStream> {
-    let mut last = anyhow!("device has no address");
     for a in addrs {
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(a)).await {
             Ok(Ok(s)) => return Ok(s),
-            Ok(Err(e)) => last = anyhow!("couldn't connect: {e}"),
-            Err(_) => last = anyhow!("couldn't connect: timed out"),
+            Ok(Err(e)) => eprintln!("connect {a}: {e}"),
+            Err(_) => eprintln!("connect {a}: timed out"),
         }
     }
-    Err(last)
+    Err(anyhow!("{UNREACHABLE}"))
 }
 
 async fn run(core: &Core, id: u64, peer: &Peer, entries: &[Entry]) -> Result<()> {
