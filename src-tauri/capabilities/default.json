@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal permissions for the hole and setup windows",
+  "windows": ["hole", "setup"],
+  "permissions": ["core:event:default", "core:webview:default", "core:window:allow-start-dragging"]
+}
